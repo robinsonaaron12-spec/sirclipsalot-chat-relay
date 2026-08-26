@@ -1,23 +1,44 @@
 const WebSocket = require("ws");
+const http = require("http");
 
 const N8N_WEBHOOK = process.env.N8N_WEBHOOK;
-const CHANNELS = (process.env.TWITCH_CHANNELS || "")
-  .split(",")
-  .map(x => x.trim().toLowerCase())
-  .filter(Boolean);
 
-function connect() {
-  const ws = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
+let channels = new Set();
+let ws;
+
+function joinChannel(channel) {
+  channel = channel.toLowerCase().replace("#", "").trim();
+  if (!channel || channels.has(channel)) return;
+
+  channels.add(channel);
+
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(`JOIN #${channel}`);
+    console.log(`Watching: ${channel}`);
+  }
+}
+
+function leaveChannel(channel) {
+  channel = channel.toLowerCase().replace("#", "").trim();
+  if (!channels.has(channel)) return;
+
+  channels.delete(channel);
+
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(`PART #${channel}`);
+    console.log(`Stopped: ${channel}`);
+  }
+}
+
+function connectTwitch() {
+  ws = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
 
   ws.on("open", () => {
     ws.send("CAP REQ :twitch.tv/tags twitch.tv/commands");
     ws.send("PASS SCHMOOPIIE");
     ws.send(`NICK justinfan${Math.floor(Math.random() * 80000 + 10000)}`);
 
-    CHANNELS.forEach(channel => {
-      ws.send(`JOIN #${channel}`);
-      console.log(`Watching: ${channel}`);
-    });
+    channels.forEach(channel => ws.send(`JOIN #${channel}`));
   });
 
   ws.on("message", async data => {
@@ -28,8 +49,6 @@ function connect() {
         ws.send("PONG :tmi.twitch.tv");
         continue;
       }
-
-      if (!line.includes(" PRIVMSG #")) continue;
 
       const match = line.match(/PRIVMSG #([^ ]+) :(.+)$/);
       if (!match) continue;
@@ -48,29 +67,53 @@ function connect() {
             timestamp: new Date().toISOString()
           })
         });
-
-        console.log(`${channel}: ${message}`);
-      } catch (error) {
-        console.error("n8n error:", error.message);
+      } catch (e) {
+        console.error(e.message);
       }
     }
   });
 
-  ws.on("close", () => {
-    console.log("Disconnected. Reconnecting...");
-    setTimeout(connect, 5000);
-  });
-
-  ws.on("error", error => {
-    console.error("Twitch error:", error.message);
-  });
+  ws.on("close", () => setTimeout(connectTwitch, 5000));
 }
 
-connect();
+connectTwitch();
 
-require("http")
-  .createServer((req, res) => {
-    res.writeHead(200);
-    res.end("SirClipsAlot Twitch Chat Relay ONLINE");
-  })
-  .listen(process.env.PORT || 3000);
+http.createServer((req, res) => {
+  if (req.method === "POST" && req.url === "/channels") {
+    let body = "";
+
+    req.on("data", chunk => body += chunk);
+
+    req.on("end", () => {
+      try {
+        const data = JSON.parse(body);
+        const wanted = new Set(
+          (data.channels || []).map(x => x.toLowerCase().trim())
+        );
+
+        [...channels].forEach(c => {
+          if (!wanted.has(c)) leaveChannel(c);
+        });
+
+        wanted.forEach(joinChannel);
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          success: true,
+          watching: [...channels]
+        }));
+      } catch {
+        res.writeHead(400);
+        res.end("Bad JSON");
+      }
+    });
+
+    return;
+  }
+
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({
+    status: "online",
+    watching: [...channels]
+  }));
+}).listen(process.env.PORT || 3000);
